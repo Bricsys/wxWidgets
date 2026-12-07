@@ -953,7 +953,13 @@ bool unexpandPath(const wxString& combinedPath, wxString& result)
 
     // multiple paths
     bool bUnExpanded(false);
+#if 1 //Bricsys change
+    // wxSplit treats '\' as an escape by default, so a UNC entry loses one
+    // leading backslash. Path lists are split only on ';'.
+    wxArrayString subPaths = wxSplit(combinedPath, s_delimiter, _T('\0'));
+#else
     wxArrayString subPaths = wxSplit(combinedPath, s_delimiter);
+#endif
 
     wxArrayString::iterator it = subPaths.begin();
     wxArrayString::iterator itEnd = subPaths.end();

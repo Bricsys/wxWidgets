@@ -150,6 +150,34 @@ static bool IsUsingFullScreenApi(WXWindow macWindow)
 }
 @end
 
+static NSWindow* GetModelessDialogOwner(NSWindow* window)
+{
+    wxNonOwnedWindowCocoaImpl* impl = [window WX_implementation];
+    wxDialog* dialog = impl ? wxDynamicCast(impl->GetWXPeer(), wxDialog) : NULL;
+    if ( !dialog || dialog->IsModal() || !dialog->GetParent() )
+        return nil;
+
+    wxWidgetImpl* peer = dialog->GetParent()->GetPeer();
+    return peer ? [peer->GetWXWidget() window] : nil;
+}
+
+static void UpdateDialogAttachment(NSWindow* window, NSWindow* owner)
+{
+    if ( !owner || ![window isVisible] )
+        return;
+
+    // A native child stays above just its owner, but also belongs to its
+    // owner's Space. Never keep that link across displays.
+    if ( [window screen] && [window screen] == [owner screen] &&
+         [owner isVisible] && [owner isOnActiveSpace] && [window isOnActiveSpace] )
+    {
+        if ( ![window parentWindow] )
+            [owner addChildWindow:window ordered:NSWindowAbove];
+    }
+    else if ( [window parentWindow] == owner )
+        [owner removeChildWindow:window];
+}
+
 //
 // wx native implementation 
 //
@@ -519,9 +547,31 @@ extern int wxOSXGetIdFromSelector(SEL action );
     }
 }
 
+- (void)windowWillMove:(NSNotification *)notification
+{
+    NSWindow* window = [notification object];
+    NSWindow* owner = GetModelessDialogOwner(window);
+    if ( owner && [window parentWindow] == owner )
+        [owner removeChildWindow:window];
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification
+{
+    // The owner can move back to a detached dialog's display too.
+    NSWindow* owner = [notification object];
+    UpdateDialogAttachment(owner, GetModelessDialogOwner(owner));
+    for ( wxWindow* tlw : wxTopLevelWindows )
+    {
+        NSWindow* window = static_cast<wxTopLevelWindow*>(tlw)->GetWXWindow();
+        if ( GetModelessDialogOwner(window) == owner )
+            UpdateDialogAttachment(window, owner);
+    }
+}
+
 - (void)windowDidMove:(NSNotification *)notification
 {
-    wxNSWindow* window = (wxNSWindow*) [notification object];
+    NSWindow* window = [notification object];
+    UpdateDialogAttachment(window, GetModelessDialogOwner(window));
     wxNonOwnedWindowCocoaImpl* windowimpl = [window WX_implementation];
     if ( windowimpl )
     {
@@ -1105,7 +1155,6 @@ bool wxNonOwnedWindowCocoaImpl::Show(bool show)
         wxNonOwnedWindow* wxpeer = GetWXPeer(); 
         if ( wxpeer )
         {
-            // add to parent window before showing
             wxDialog * const dialog = wxDynamicCast(wxpeer, wxDialog);
             if ( wxpeer->GetParent() && dialog )
             {
@@ -1114,15 +1163,6 @@ bool wxNonOwnedWindowCocoaImpl::Show(bool show)
                 {
                     NSWindow* parentNSWindow = [parentView window];
                     if ( parentNSWindow ) {
-                        // Bricsys change begin #67313
-                        if ( !dialog->IsModal() )
-                            [parentNSWindow addChildWindow:m_macWindow ordered:NSWindowAbove];
-                        // Bricsys change end
-
-                        // we used to call [parentNSWindow addChildWindow:m_macWindow here
-                        // but this lead to problems with Spaces (modal windows disappeared
-                        // when dragged to a different space)
-
                         // If the parent is modal, windows with wxFRAME_FLOAT_ON_PARENT style need
                         // to be in NSModalPanelWindowLevel and not NSFloatingWindowLevel to stay
                         // above the parent.
@@ -1140,6 +1180,7 @@ bool wxNonOwnedWindowCocoaImpl::Show(bool show)
                 [m_macWindow makeKeyAndOrderFront:nil];
             else 
                 [m_macWindow orderFront:nil]; 
+            UpdateDialogAttachment(m_macWindow, GetModelessDialogOwner(m_macWindow));
         }
         [[m_macWindow contentView] setNeedsDisplay: YES];
     }
@@ -1235,8 +1276,16 @@ bool wxNonOwnedWindowCocoaImpl::CanSetTransparent()
 void wxNonOwnedWindowCocoaImpl::MoveWindow(int x, int y, int width, int height)
 {
     NSRect r = wxToNSRect( NULL, wxRect(x,y,width, height) );
+    // Programmatic moves don't send windowWillMove:.
+    NSWindow* owner = [m_macWindow parentWindow];
+    const bool detach = owner && owner == GetModelessDialogOwner(m_macWindow) &&
+                        !NSContainsRect([[owner screen] frame], r);
+    if ( detach )
+        [owner removeChildWindow:m_macWindow];
     // do not trigger refreshes upon invisible and possible partly created objects
     [m_macWindow setFrame:r display:GetWXPeer()->IsShownOnScreen()];
+    if ( detach )
+        UpdateDialogAttachment(m_macWindow, GetModelessDialogOwner(m_macWindow));
 }
 
 void wxNonOwnedWindowCocoaImpl::GetPosition( int &x, int &y ) const
